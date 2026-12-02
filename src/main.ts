@@ -1,23 +1,17 @@
 import { createServer } from "node:http";
+import { Layer, pipe } from "effect";
+import { HttpRouter } from "effect/http";
 import { NodeHttpServer, NodeRuntime } from "@effect/platform-node";
-import { HttpServer } from "@effect/platform";
-import { Effect, Layer } from "effect";
 
-import { Auth } from "./auth.js";
+import { AuthDefault } from "./auth.js";
 import { ServerConfig } from "./config.js";
-import { router } from "./http.js";
+import { routes } from "./http.js";
 
-const server = router.pipe(HttpServer.serve(), HttpServer.withLogAddress);
+const serverLayer = pipe(HttpRouter.serve(routes), Layer.provide(AuthDefault));
 
-const ServerLive = server.pipe(
-  Layer.provide(Auth.Default),
-  Layer.provide(NodeHttpServer.layerConfig(createServer, ServerConfig))
+const appLayer = Layer.provide(
+  serverLayer,
+  NodeHttpServer.layerConfig(createServer, ServerConfig)
 );
 
-NodeRuntime.runMain(
-  Layer.launch(ServerLive).pipe(
-    Effect.tapErrorCause((cause) =>
-      Effect.logError("Server failed to start", cause)
-    )
-  )
-);
+pipe(Layer.launch(appLayer), NodeRuntime.runMain);

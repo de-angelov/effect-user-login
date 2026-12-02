@@ -1,53 +1,87 @@
 import { Schema } from "effect";
 
-export const Username = Schema.Trim.pipe(
-  Schema.minLength(3, { message: () => "Username must be at least 3 characters." }),
-  Schema.maxLength(32, { message: () => "Username must be at most 32 characters." }),
+export const Username = Schema.String.pipe(
+  Schema.check(
+    Schema.isMinLength(3, {
+      message: "Username must be at least 3 characters."
+    }),
+    Schema.isMaxLength(32, {
+      message: "Username must be at most 32 characters."
+    })
+  ),
   Schema.brand("Username")
 );
-export type Username = Schema.Schema.Type<typeof Username>;
+export type Username = typeof Username.Type;
 
-export const LoginUsername = Schema.Trim.pipe(
-  Schema.minLength(1, { message: () => "Username is required." }),
-  Schema.maxLength(32, { message: () => "Username must be at most 32 characters." }),
-  Schema.brand("Username")
+export const LoginUsername = Schema.String.pipe(
+  Schema.check(
+    Schema.isMinLength(1, { message: "Username is required." }),
+    Schema.isMaxLength(32, {
+      message: "Username must be at most 32 characters."
+    })
+  ),
+  Schema.brand("LoginUsername")
 );
-export type LoginUsername = Schema.Schema.Type<typeof LoginUsername>;
+export type LoginUsername = typeof LoginUsername.Type;
 
 export const Password = Schema.String.pipe(
-  Schema.minLength(8, { message: () => "Password must be at least 8 characters." }),
-  Schema.maxLength(128, { message: () => "Password must be at most 128 characters." }),
+  Schema.check(
+    Schema.isMinLength(8, {
+      message: "Password must be at least 8 characters."
+    }),
+    Schema.isMaxLength(128, {
+      message: "Password must be at most 128 characters."
+    })
+  ),
   Schema.brand("Password")
 );
-export type Password = Schema.Schema.Type<typeof Password>;
+export type Password = typeof Password.Type;
 
 export const LoginPassword = Schema.String.pipe(
-  Schema.minLength(1, { message: () => "Password is required." }),
-  Schema.maxLength(128, { message: () => "Password must be at most 128 characters." }),
+  Schema.check(
+    Schema.isMinLength(1, { message: "Password is required." }),
+    Schema.isMaxLength(128, {
+      message: "Password must be at most 128 characters."
+    })
+  ),
   Schema.brand("LoginPassword")
 );
-export type LoginPassword = Schema.Schema.Type<typeof LoginPassword>;
+export type LoginPassword = typeof LoginPassword.Type;
 
-export const HashedPassword = Schema.String.pipe(Schema.brand("HashedPassword"));
-export type HashedPassword = Schema.Schema.Type<typeof HashedPassword>;
+export const HashedPassword = Schema.String.pipe(
+  Schema.brand("HashedPassword")
+);
+export type HashedPassword = typeof HashedPassword.Type;
 
 export const UserId = Schema.Int.pipe(Schema.brand("UserId"));
-export type UserId = Schema.Schema.Type<typeof UserId>;
+export type UserId = typeof UserId.Type;
 
 export const SessionToken = Schema.String.pipe(
-  Schema.minLength(1),
+  Schema.check(Schema.isMinLength(1)),
   Schema.brand("SessionToken")
 );
-export type SessionToken = Schema.Schema.Type<typeof SessionToken>;
+export type SessionToken = typeof SessionToken.Type;
 
 export const RegisterCredentials = Schema.Struct({
   username: Username,
   password: Password
 });
-export type RegisterCredentials = Schema.Schema.Type<typeof RegisterCredentials>;
+export type RegisterCredentials = typeof RegisterCredentials.Type;
 
 export const LoginCredentials = Schema.Struct({
   username: LoginUsername,
   password: LoginPassword
 });
-export type LoginCredentials = Schema.Schema.Type<typeof LoginCredentials>;
+export type LoginCredentials = typeof LoginCredentials.Type;
+
+export const CurrentUser = Schema.Struct({
+  id: UserId,
+  username: Username
+});
+export type CurrentUser = typeof CurrentUser.Type;
+
+export const Session = Schema.Struct({
+  user: CurrentUser,
+  token: SessionToken
+});
+export type Session = typeof Session.Type;

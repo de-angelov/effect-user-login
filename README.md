@@ -14,15 +14,15 @@ the same small application, implemented with a different effect system and web s
 - Schema-validated input with branded domain types
 - Session cookies backed by PostgreSQL
 - A protected `/secret` route
-- Password hashing with Node's `scrypt`
+- Password hashing with Effect's `Kdf` (PBKDF2-SHA256)
 - Effect services, layers, and typed SQL queries
 
 ## Stack
 
 - **TypeScript** — typed JavaScript
 - **Effect** — typed effects, dependency injection through layers, `Schema`, and error handling
-- **@effect/platform** — HTTP server and router
-- **@effect/sql** — typed SQL queries with `Model` and `SqlSchema`
+- **`effect/http`** — HTTP server and router
+- **`effect/sql`** — typed SQL queries with `SqlSchema`
 - **@effect/sql-pg** — PostgreSQL driver for Effect SQL
 - **@kitajs/html** — type-safe JSX templates that render to HTML strings
 - **PostgreSQL** — users and sessions
@@ -79,8 +79,8 @@ it. Trusted layout markup and CSS are emitted as-is.
 
 - `src/config.ts` reads `PORT`, `HOST`, and `DATABASE_URL` with `Config`; the HTTP and SQL layers consume those configs directly.
 - `src/domain.ts` defines branded `Schema` types for usernames, passwords, session tokens, and credentials. Validation happens once at the HTTP boundary and the rest of the app uses the branded types.
-- `src/database.ts` models a user row with `Model.Class` and uses `SqlSchema` for typed queries. Lookups return `Option`, and unique violations are mapped to a domain error.
-- `src/auth.ts` exposes `Auth` as an `Effect.Service` with accessors and self-contained dependencies. Its operations are wrapped in `Effect.fn` for named traces.
+- `src/database.ts` maps rows with `Schema.Struct` and uses `SqlSchema` for typed queries. Lookups return `Option`, and unique violations are detected through `SqlError` and mapped to a domain error.
+- `src/auth.ts` exposes `Auth` as a `Context.Service` built with `Layer.effect`, with dependencies supplied by `Layer.provide` / `Layer.mergeAll`. Its operations are wrapped in `Effect.fn` for named traces.
 - `src/http.ts` keeps route handlers as effects and maps domain errors to HTTP responses with `Effect.catchTags`.
 - `src/main.ts` only composes the server layer and launches it. Configuration and dependencies are supplied by layers.
 
@@ -89,6 +89,10 @@ it. Trusted layout markup and CSS are emitted as-is.
 This is a small comparison example, not a production auth system. It keeps the
 session model deliberately simple and does not include CSRF protection, rate
 limiting, or password reset flows.
+
+The password hashing format changed with the Effect 4 migration
+(PBKDF2-SHA256 instead of scrypt). Hashes created by older versions are not
+recognized.
 
 The `.npmrc` file omits optional native dependencies (such as file watchers)
 that this example does not use, which keeps installation small and avoids

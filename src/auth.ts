@@ -1,37 +1,59 @@
-import { Effect, Option } from "effect";
-import { randomBytes } from "node:crypto";
+import { Context, Effect, Layer, Option, Schema } from "effect";
+import { SecureRandom } from "effect/crypto";
+import { Base64Url } from "effect/encoding";
+import { NodeCrypto } from "@effect/platform-node";
 
-import { CurrentUser, Database } from "./database.js";
+import { Database, DatabaseLive } from "./database.js";
 import {
+  CurrentUser,
   LoginCredentials,
   RegisterCredentials,
+  Session,
   SessionToken
 } from "./domain.js";
 import {
   type AppError,
-  type CryptoError,
   type DatabaseError,
   InvalidCredentials
 } from "./errors.js";
-import { PasswordHasher } from "./password.js";
+import { PasswordHasher, PasswordHasherLive } from "./password.js";
 
-export interface Session {
-  readonly user: CurrentUser;
-  readonly token: SessionToken;
-}
+const decodeSessionToken = Schema.decodeUnknownSync(SessionToken);
 
-const newSessionToken = (): SessionToken =>
-  SessionToken.make(randomBytes(32).toString("base64url"));
+const invalidCredentials = (): Effect.Effect<never, InvalidCredentials> =>
+  Effect.fail(
+    new InvalidCredentials({ message: "Invalid username or password." })
+  );
 
-export class Auth extends Effect.Service<Auth>()("Auth", {
-  accessors: true,
-  effect: Effect.gen(function* () {
+export class Auth extends Context.Service<
+  Auth,
+  {
+    readonly register: (
+      credentials: RegisterCredentials
+    ) => Effect.Effect<Session, AppError>;
+    readonly login: (
+      credentials: LoginCredentials
+    ) => Effect.Effect<Session, AppError>;
+    readonly currentUser: (
+      token: SessionToken
+    ) => Effect.Effect<Option.Option<CurrentUser>, DatabaseError>;
+    readonly logout: (
+      token: SessionToken
+    ) => Effect.Effect<void, DatabaseError>;
+  }
+>()("Auth") {}
+
+const AuthCore = Layer.effect(
+  Auth,
+  Effect.gen(function* () {
     const database = yield* Database;
     const passwords = yield* PasswordHasher;
+    const random = yield* SecureRandom.SecureRandom;
 
     const createSession = Effect.fn("Auth.createSession")(
       function* (user: CurrentUser): Effect.fn.Return<Session, DatabaseError> {
-        const token = newSessionToken();
+        const tokenBytes = yield* random.randomBytes(32);
+        const token = decodeSessionToken(Base64Url.encode(tokenBytes));
         yield* database.createSession(token, user.id);
         return { user, token };
       }
@@ -47,28 +69,20 @@ export class Auth extends Effect.Service<Auth>()("Auth", {
           passwordHash
         );
 
-        return yield* createSession({
-          id: user.id,
-          username: user.username
-        });
+        return yield* createSession(user);
       }
     );
 
     const login = Effect.fn("Auth.login")(
       function* (
         credentials: LoginCredentials
-      ): Effect.fn.Return<
-        Session,
-        InvalidCredentials | DatabaseError | CryptoError
-      > {
+      ): Effect.fn.Return<Session, AppError> {
         const maybeUser = yield* database.findUserByUsername(
           credentials.username
         );
 
         if (Option.isNone(maybeUser)) {
-          return yield* new InvalidCredentials({
-            message: "Invalid username or password."
-          });
+          return yield* invalidCredentials();
         }
 
         const user = maybeUser.value;
@@ -78,9 +92,7 @@ export class Auth extends Effect.Service<Auth>()("Auth", {
         );
 
         if (!valid) {
-          return yield* new InvalidCredentials({
-            message: "Invalid username or password."
-          });
+          return yield* invalidCredentials();
         }
 
         return yield* createSession({
@@ -105,6 +117,10 @@ export class Auth extends Effect.Service<Auth>()("Auth", {
     );
 
     return { register, login, currentUser, logout };
-  }),
-  dependencies: [Database.Default, PasswordHasher.Default]
-}) {}
+  })
+);
+
+export const AuthDefault = Layer.provide(
+  AuthCore,
+  Layer.mergeAll(DatabaseLive, PasswordHasherLive, NodeCrypto.layer)
+);

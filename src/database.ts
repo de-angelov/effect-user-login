@@ -1,10 +1,18 @@
-import { Effect, Option, Schema } from "effect";
-import { Model, SqlClient, SqlSchema } from "@effect/sql";
-import type { SqlError } from "@effect/sql/SqlError";
+import {
+  Config,
+  Context,
+  Effect,
+  Layer,
+  Option,
+  Schema,
+  pipe
+} from "effect";
+import { SqlClient, SqlError, SqlSchema } from "effect/sql";
 import { PgClient } from "@effect/sql-pg";
 
 import { DatabaseConfig } from "./config.js";
 import {
+  CurrentUser,
   HashedPassword,
   SessionToken,
   UserId,
@@ -12,54 +20,59 @@ import {
 } from "./domain.js";
 import { DatabaseError, UsernameTaken } from "./errors.js";
 
-export class User extends Model.Class<User>("User")({
-  id: Model.Generated(UserId),
-  username: Username,
-  passwordHash: Schema.propertySignature(HashedPassword).pipe(
-    Schema.fromKey("password_hash")
-  )
-}) {}
-
-export const CurrentUser = Schema.Struct({
+export const UserRow = Schema.Struct({
   id: UserId,
-  username: Username
-});
-export type CurrentUser = Schema.Schema.Type<typeof CurrentUser>;
-
-const CreateUserRequest = Schema.Struct({
   username: Username,
-  passwordHash: Schema.propertySignature(HashedPassword).pipe(
-    Schema.fromKey("password_hash")
-  )
+  passwordHash: HashedPassword
 });
+export type UserRow = typeof UserRow.Type;
 
-const FindUserByUsernameRequest = Schema.Struct({
-  username: Username
+const DbUserRow = Schema.Struct({
+  id: UserId,
+  username: Username,
+  password_hash: HashedPassword
 });
+type DbUserRow = typeof DbUserRow.Type;
 
-const FindUserBySessionRequest = Schema.Struct({
-  token: SessionToken
-});
+const pgConfig = pipe(
+  DatabaseConfig.url,
+  Config.map((url) => ({ url }))
+);
 
-const CreateSessionRequest = Schema.Struct({
-  token: SessionToken,
-  userId: UserId
-});
+const pgLayer = PgClient.layerConfig(pgConfig);
 
-const DeleteSessionRequest = Schema.Struct({
-  token: SessionToken
-});
+const dbError = (cause: unknown): DatabaseError =>
+  new DatabaseError({ message: "Database query failed.", cause });
 
-const isUniqueViolation = (error: SqlError): boolean => {
-  const cause = error.cause as { readonly code?: string } | undefined;
-  return cause?.code === "23505";
-};
+const isUniqueViolation = (cause: unknown): boolean =>
+  SqlError.isSqlError(cause) && cause.reason._tag === "UniqueViolation";
 
-const toDatabaseError = (error: unknown): DatabaseError =>
-  new DatabaseError({ message: "Database query failed.", cause: error });
+export class Database extends Context.Service<
+  Database,
+  {
+    readonly createUser: (
+      username: Username,
+      passwordHash: HashedPassword
+    ) => Effect.Effect<CurrentUser, UsernameTaken | DatabaseError>;
+    readonly findUserByUsername: (
+      username: string
+    ) => Effect.Effect<Option.Option<UserRow>, DatabaseError>;
+    readonly createSession: (
+      token: SessionToken,
+      userId: UserId
+    ) => Effect.Effect<void, DatabaseError>;
+    readonly findUserBySession: (
+      token: SessionToken
+    ) => Effect.Effect<Option.Option<CurrentUser>, DatabaseError>;
+    readonly deleteSession: (
+      token: SessionToken
+    ) => Effect.Effect<void, DatabaseError>;
+  }
+>()("Database") {}
 
-export class Database extends Effect.Service<Database>()("Database", {
-  effect: Effect.gen(function* () {
+const DatabaseCore = Layer.effect(
+  Database,
+  Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
     yield* sql`
@@ -69,7 +82,7 @@ export class Database extends Effect.Service<Database>()("Database", {
         password_hash TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
-    `.pipe(Effect.mapError(toDatabaseError));
+    `.pipe(Effect.mapError(dbError));
 
     yield* sql`
       CREATE TABLE IF NOT EXISTS sessions (
@@ -77,22 +90,25 @@ export class Database extends Effect.Service<Database>()("Database", {
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW() + INTERVAL '7 days'
       )
-    `.pipe(Effect.mapError(toDatabaseError));
+    `.pipe(Effect.mapError(dbError));
 
     const createUserQuery = SqlSchema.findOne({
-      Request: CreateUserRequest,
-      Result: User,
-      execute: ({ username, password_hash }) => sql`
+      Request: Schema.Struct({
+        username: Username,
+        passwordHash: HashedPassword
+      }),
+      Result: CurrentUser,
+      execute: ({ username, passwordHash }) => sql`
         INSERT INTO users (username, password_hash)
-        VALUES (${username}, ${password_hash})
-        RETURNING id, username, password_hash
+        VALUES (${username}, ${passwordHash})
+        RETURNING id, username
       `
     });
 
-    const findUserByUsernameQuery = SqlSchema.findOne({
-      Request: FindUserByUsernameRequest,
-      Result: User,
-      execute: ({ username }) => sql`
+    const findUserByUsernameQuery = SqlSchema.findOneOption({
+      Request: Schema.String,
+      Result: DbUserRow,
+      execute: (username) => sql`
         SELECT id, username, password_hash
         FROM users
         WHERE username = ${username}
@@ -100,10 +116,21 @@ export class Database extends Effect.Service<Database>()("Database", {
       `
     });
 
-    const findUserBySessionQuery = SqlSchema.findOne({
-      Request: FindUserBySessionRequest,
+    const createSessionQuery = SqlSchema.void({
+      Request: Schema.Struct({
+        token: SessionToken,
+        userId: UserId
+      }),
+      execute: ({ token, userId }) => sql`
+        INSERT INTO sessions (token, user_id)
+        VALUES (${token}, ${userId})
+      `
+    });
+
+    const findUserBySessionQuery = SqlSchema.findOneOption({
+      Request: SessionToken,
       Result: CurrentUser,
-      execute: ({ token }) => sql`
+      execute: (token) => sql`
         SELECT u.id, u.username
         FROM sessions s
         JOIN users u ON u.id = s.user_id
@@ -113,101 +140,58 @@ export class Database extends Effect.Service<Database>()("Database", {
       `
     });
 
-    const createSessionQuery = SqlSchema.void({
-      Request: CreateSessionRequest,
-      execute: ({ token, userId }) => sql`
-        INSERT INTO sessions (token, user_id)
-        VALUES (${token}, ${userId})
-      `
-    });
-
     const deleteSessionQuery = SqlSchema.void({
-      Request: DeleteSessionRequest,
-      execute: ({ token }) => sql`
+      Request: SessionToken,
+      execute: (token) => sql`
         DELETE FROM sessions
         WHERE token = ${token}
       `
     });
 
-    const createUser = Effect.fn("Database.createUser")(
-      function* (
+    return {
+      createUser: (
         username: Username,
         passwordHash: HashedPassword
-      ): Effect.fn.Return<User, UsernameTaken | DatabaseError> {
-        const maybeUser = yield* createUserQuery({ username, passwordHash }).pipe(
-          Effect.catchAll(
-            (error): Effect.Effect<never, UsernameTaken | DatabaseError> => {
-              if (error._tag === "SqlError" && isUniqueViolation(error)) {
-                return Effect.fail(
-                  new UsernameTaken({
-                    message: "That username is already taken."
-                  })
-                );
-              }
-
-              return Effect.fail(toDatabaseError(error));
-            }
+      ): Effect.Effect<CurrentUser, UsernameTaken | DatabaseError> =>
+        createUserQuery({ username, passwordHash }).pipe(
+          Effect.mapError((cause) =>
+            isUniqueViolation(cause)
+              ? new UsernameTaken({
+                  message: "That username is already taken."
+                })
+              : dbError(cause)
           )
-        );
+        ),
 
-        return yield* Option.match(maybeUser, {
-          onNone: () =>
-            Effect.fail(
-              new DatabaseError({ message: "Could not create the user." })
-            ),
-          onSome: Effect.succeed
-        });
-      }
-    );
+      findUserByUsername: (
+        username: string
+      ): Effect.Effect<Option.Option<UserRow>, DatabaseError> =>
+        findUserByUsernameQuery(username).pipe(
+          Effect.map(
+            Option.map((row) => ({
+              id: row.id,
+              username: row.username,
+              passwordHash: row.password_hash
+            }))
+          ),
+          Effect.mapError(dbError)
+        ),
 
-    const findUserByUsername = Effect.fn("Database.findUserByUsername")(
-      function* (
-        username: Username
-      ): Effect.fn.Return<Option.Option<User>, DatabaseError> {
-        return yield* findUserByUsernameQuery({ username }).pipe(
-          Effect.mapError(toDatabaseError)
-        );
-      }
-    );
-
-    const createSession = Effect.fn("Database.createSession")(
-      function* (
+      createSession: (
         token: SessionToken,
         userId: UserId
-      ): Effect.fn.Return<void, DatabaseError> {
-        yield* createSessionQuery({ token, userId }).pipe(
-          Effect.mapError(toDatabaseError)
-        );
-      }
-    );
+      ): Effect.Effect<void, DatabaseError> =>
+        createSessionQuery({ token, userId }).pipe(Effect.mapError(dbError)),
 
-    const findUserBySession = Effect.fn("Database.findUserBySession")(
-      function* (
+      findUserBySession: (
         token: SessionToken
-      ): Effect.fn.Return<Option.Option<CurrentUser>, DatabaseError> {
-        return yield* findUserBySessionQuery({ token }).pipe(
-          Effect.mapError(toDatabaseError)
-        );
-      }
-    );
+      ): Effect.Effect<Option.Option<CurrentUser>, DatabaseError> =>
+        findUserBySessionQuery(token).pipe(Effect.mapError(dbError)),
 
-    const deleteSession = Effect.fn("Database.deleteSession")(
-      function* (
-        token: SessionToken
-      ): Effect.fn.Return<void, DatabaseError> {
-        yield* deleteSessionQuery({ token }).pipe(
-          Effect.mapError(toDatabaseError)
-        );
-      }
-    );
-
-    return {
-      createUser,
-      findUserByUsername,
-      createSession,
-      findUserBySession,
-      deleteSession
+      deleteSession: (token: SessionToken): Effect.Effect<void, DatabaseError> =>
+        deleteSessionQuery(token).pipe(Effect.mapError(dbError))
     };
-  }),
-  dependencies: [PgClient.layerConfig(DatabaseConfig)]
-}) {}
+  })
+);
+
+export const DatabaseLive = Layer.provide(DatabaseCore, pgLayer);
